@@ -14,8 +14,6 @@ enum HIDPP {
     static let errorFeatureIndex: UInt8 = 0xFF
 
     static let rootFeatureIndex: UInt8 = 0x00
-    static let unifiedBatteryFeature: UInt16 = 0x1004
-    static let batteryStatusFeature: UInt16 = 0x1000
 
     static func request(featureIndex: UInt8, function: UInt8, params: [UInt8] = []) -> [UInt8] {
         let header = [longReportID, directDeviceIndex, featureIndex, (function << 4) | softwareID]
@@ -45,25 +43,44 @@ enum HIDPP {
         return response[4]
     }
 
-    /// Both UnifiedBattery.get_status (fn 1) and BatteryStatus.get_level (fn 0) put the percent in params[0].
-    static func batteryPercent(from response: [UInt8]) -> Int? {
-        guard response.count > 4 else { return nil }
-        return BluetoothParser.validPercent(Int(response[4]))
+    /// Percent and charging flag from a battery reply: params[0] charge, params[1] level flags, params[2] status.
+    static func batteryStatus(from response: [UInt8], feature: BatteryFeature) -> (percent: Int, isCharging: Bool)? {
+        guard response.count > 6 else { return nil }
+        let isCharging = feature.chargingCodes.contains(response[6])
+        let charge = Int(response[4])
+        if charge != 0 { return BluetoothParser.validPercent(charge).map { ($0, isCharging) } }
+        // 0 is "unknown" for BatteryStatus; UnifiedBattery devices without state-of-charge report only level flags.
+        guard feature == .unified, let approx = approximatePercent(levelFlags: response[5]) else { return nil }
+        return (approx, isCharging)
     }
 
-    /// UnifiedBattery (0x1004) charging_status in params[2]: 1 charging, 2 slow charging (3 = full, 4 = error).
-    static let unifiedBatteryChargingCodes: Set<UInt8> = [1, 2]
-    /// BatteryStatus (0x1000) status in params[2]: 1 recharging, 2 almost full, 4 slow recharge (3 = full).
-    static let batteryStatusChargingCodes: Set<UInt8> = [1, 2, 4]
-
-    static func isCharging(from response: [UInt8], chargingCodes: Set<UInt8>) -> Bool {
-        response.count > 6 && chargingCodes.contains(response[6])
+    /// UnifiedBattery level flags → representative percent (highest set level wins).
+    /// shortcut: shows an estimate as a plain percent; add an "approximate" flag to the UI if it misleads.
+    static func approximatePercent(levelFlags: UInt8) -> Int? {
+        if levelFlags & 0x08 != 0 { return 100 }  // full
+        if levelFlags & 0x04 != 0 { return 50 }   // good
+        if levelFlags & 0x02 != 0 { return 15 }   // low
+        if levelFlags & 0x01 != 0 { return 5 }    // critical
+        return nil
     }
+}
 
-    /// Percent plus charging flag from a battery reply; nil when the percent is invalid.
-    static func batteryStatus(from response: [UInt8], chargingCodes: Set<UInt8>) -> (percent: Int, isCharging: Bool)? {
-        batteryPercent(from: response).map { ($0, isCharging(from: response, chargingCodes: chargingCodes)) }
-    }
+/// HID++ battery features, in preference order.
+enum BatteryFeature: UInt16, CaseIterable {
+    case unified = 0x1004  // UnifiedBattery
+    case legacy = 0x1000   // BatteryStatus
+
+    var statusFunction: UInt8 { self == .unified ? 1 : 0 }
+
+    /// Status codes meaning "charging": UnifiedBattery 1 charging, 2 slow (3 full, 4 error);
+    /// BatteryStatus 1 recharging, 2 almost full, 4 slow recharge (3 full).
+    var chargingCodes: Set<UInt8> { self == .unified ? [1, 2] : [1, 2, 4] }
+}
+
+/// Where a device's battery feature lives; cached so later reads skip the lookup round trip.
+struct FeatureRef: Equatable {
+    let feature: BatteryFeature
+    let index: UInt8
 }
 
 /// One battery value read over HID++. `address` is normalized (see `BluetoothDevice.normalizedAddress`).
@@ -82,16 +99,19 @@ enum HIDPPBatteryReader {
     /// Undocumented IOHIDDevice property holding the Bluetooth MAC as "d3-6f-e1-af-73-8f".
     private static let deviceAddressKey = "DeviceAddress"
 
-    /// Readings plus names of devices macOS refused to open (Input Monitoring not granted).
+    /// Readings, names of devices macOS refused to open (Input Monitoring not granted),
+    /// and battery feature locations to pass back in on the next read.
     struct Result: Equatable {
         var readings: [HIDPPReading] = []
         var deniedDevices: [String] = []
+        var features: [String: FeatureRef] = [:]
     }
 
     /// Reads only the devices in `wanted` (matched by address, else by name). Blocks the calling thread.
-    /// Devices are opened one by one: macOS gates keyboards behind Input Monitoring but not mice.
+    /// Devices are opened one by one so one failure does not hide the rest; all need Input Monitoring.
+    /// `knownFeatures` (keyed by address, else name) skips the feature lookup for devices seen before.
     /// shortcut: Bluetooth-direct devices only (device index 0xFF); add receiver slots 1...6 for Unifying/Bolt dongles.
-    static func read(wanted: [BluetoothDevice]) -> Result {
+    static func read(wanted: [BluetoothDevice], knownFeatures: [String: FeatureRef] = [:]) -> Result {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: HIDPP.logitechVendorID] as CFDictionary)
         guard let runLoop = CFRunLoopGetCurrent() else { return Result() }
@@ -114,11 +134,13 @@ enum HIDPPBatteryReader {
                 IOHIDDeviceUnscheduleFromRunLoop(device, runLoop, CFRunLoopMode.defaultMode.rawValue)
                 IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
             }
-            guard let status = DeviceSession(device: device).batteryStatus() else {
+            let cacheKey = address ?? name
+            guard let status = DeviceSession(device: device).batteryStatus(known: knownFeatures[cacheKey]) else {
                 Logger.app.notice("HID++: no battery reply from \(name, privacy: .public)")
                 return
             }
             Logger.app.notice("HID++: \(name, privacy: .public) battery \(status.percent)% charging=\(status.isCharging)")
+            result.features[cacheKey] = status.ref
             result.readings.append(
                 HIDPPReading(address: address, name: name, percent: status.percent, isCharging: status.isCharging))
         }
@@ -153,7 +175,8 @@ enum HIDPPBatteryReader {
             buffer.deallocate()
         }
 
-        func batteryStatus() -> (percent: Int, isCharging: Bool)? {
+        /// Tries the cached feature first (indices can change after a firmware update), then looks features up.
+        func batteryStatus(known: FeatureRef?) -> (percent: Int, isCharging: Bool, ref: FeatureRef)? {
             let context = Unmanaged.passUnretained(self).toOpaque()
             IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, { context, _, _, _, _, report, length in
                 guard let context else { return }
@@ -161,20 +184,21 @@ enum HIDPPBatteryReader {
                 session.receive(Array(UnsafeBufferPointer(start: report, count: length)))
             }, context)
 
-            if let index = lookup(HIDPP.unifiedBatteryFeature),
-               let reply = send(HIDPP.request(featureIndex: index, function: 1)),
-               let status = HIDPP.batteryStatus(from: reply, chargingCodes: HIDPP.unifiedBatteryChargingCodes) {
-                return status
+            if let known, let status = query(known) {
+                return (status.percent, status.isCharging, known)
             }
-            if let index = lookup(HIDPP.batteryStatusFeature),
-               let reply = send(HIDPP.request(featureIndex: index, function: 0)) {
-                return HIDPP.batteryStatus(from: reply, chargingCodes: HIDPP.batteryStatusChargingCodes)
+            for feature in BatteryFeature.allCases {
+                guard let index = send(HIDPP.featureLookup(feature.rawValue)).flatMap(HIDPP.featureIndex)
+                else { continue }
+                let ref = FeatureRef(feature: feature, index: index)
+                if let status = query(ref) { return (status.percent, status.isCharging, ref) }
             }
             return nil
         }
 
-        private func lookup(_ feature: UInt16) -> UInt8? {
-            send(HIDPP.featureLookup(feature)).flatMap(HIDPP.featureIndex)
+        private func query(_ ref: FeatureRef) -> (percent: Int, isCharging: Bool)? {
+            send(HIDPP.request(featureIndex: ref.index, function: ref.feature.statusFunction))
+                .flatMap { HIDPP.batteryStatus(from: $0, feature: ref.feature) }
         }
 
         private func receive(_ report: [UInt8]) {

@@ -26,6 +26,7 @@ final class BatteryStore: ObservableObject {
     private let notifier = Notifier()
     private var lowAlertedKeys: Set<String> = []
     private var hidppReadings: [HIDPPReading] = []
+    private var hidppFeatures: [String: FeatureRef] = [:]
 
     init() {
         notifier.requestAuthorization()
@@ -51,7 +52,8 @@ final class BatteryStore: ObservableObject {
                 errorMessage = nil
                 lastUpdated = Date()
                 if !parsed.isEmpty {
-                    let result = await Self.readHIDPPBatteries(wanted: parsed)
+                    let result = await Self.readHIDPPBatteries(wanted: parsed, knownFeatures: hidppFeatures)
+                    hidppFeatures = result.features
                     hidppReadings = result.readings
                     hidppDeniedDevices = result.deniedDevices
                     publish(parsed)
@@ -85,9 +87,14 @@ final class BatteryStore: ObservableObject {
     }
 
     /// shortcut: blocks a pool thread (≤0.5s per request) while pumping its run loop; move to a dedicated Thread if devices multiply.
-    private static func readHIDPPBatteries(wanted: [BluetoothDevice]) async -> HIDPPBatteryReader.Result {
-        await Task.detached { HIDPPBatteryReader.read(wanted: wanted) }.value
+    private static func readHIDPPBatteries(
+        wanted: [BluetoothDevice], knownFeatures: [String: FeatureRef]
+    ) async -> HIDPPBatteryReader.Result {
+        await Task.detached { HIDPPBatteryReader.read(wanted: wanted, knownFeatures: knownFeatures) }.value
     }
+
+    /// Kills a hung system_profiler so `isLoading` is always released and later refreshes still run.
+    nonisolated static let profilerTimeout: TimeInterval = 10
 
     private static func runSystemProfiler() async throws -> Data {
         try await Task.detached {
@@ -98,8 +105,13 @@ final class BatteryStore: ObservableObject {
             process.standardOutput = pipe
             process.standardError = FileHandle.nullDevice
             try process.run()
+            DispatchQueue.global().asyncAfter(deadline: .now() + profilerTimeout) {
+                if process.isRunning { process.terminate() }
+            }
+            // Returns at EOF, i.e. when the process exits or is terminated above.
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
+            if process.terminationReason == .uncaughtSignal { throw ProfilerError.timedOut }
             guard process.terminationStatus == 0 else { throw ProfilerError.failed(process.terminationStatus) }
             return data
         }.value
@@ -107,9 +119,13 @@ final class BatteryStore: ObservableObject {
 
     enum ProfilerError: LocalizedError {
         case failed(Int32)
+        case timedOut
+
         var errorDescription: String? {
-            if case .failed(let code) = self { return "system_profiler 실행 실패 (코드 \(code))" }
-            return nil
+            switch self {
+            case .failed(let code): return "system_profiler 실행 실패 (코드 \(code))"
+            case .timedOut: return "블루투스 정보 조회 시간 초과 (\(Int(BatteryStore.profilerTimeout))초)"
+            }
         }
     }
 }

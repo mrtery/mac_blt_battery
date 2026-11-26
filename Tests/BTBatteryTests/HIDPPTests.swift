@@ -20,7 +20,7 @@ func parsesRealReplies() {
     #expect(HIDPP.isResponse(lookupReply, to: lookup))
     #expect(HIDPP.featureIndex(from: lookupReply) == 8)
     #expect(HIDPP.isResponse(statusReply, to: status))
-    #expect(HIDPP.batteryPercent(from: statusReply) == 100)
+    #expect(HIDPP.batteryStatus(from: statusReply, feature: .unified)?.percent == 100)
 }
 
 @Test("Unsupported feature (index 0) yields nil")
@@ -37,10 +37,28 @@ func errorAndUnrelatedReports() {
     #expect(!HIDPP.isResponse([0x02, 0x00, 0x01], to: status))
 }
 
-@Test("Battery percent uses the shared 0...100 range")
+@Test("Out-of-range charge is rejected")
 func batteryPercentRange() {
-    #expect(HIDPP.batteryPercent(from: report([0x11, 0xFF, 0x08, 0x11, 0x00])) == 0)
-    #expect(HIDPP.batteryPercent(from: report([0x11, 0xFF, 0x08, 0x11, 0xC8])) == nil)
+    #expect(HIDPP.batteryStatus(from: report([0x11, 0xFF, 0x08, 0x11, 0xC8, 0x08]), feature: .unified) == nil)
+}
+
+@Test("Level-only UnifiedBattery reply (charge 0) uses level flags instead of 0%")
+func levelOnlyReply() {
+    #expect(HIDPP.batteryStatus(from: report([0x11, 0xFF, 0x08, 0x11, 0x00, 0x04, 0x00]), feature: .unified)! == (50, false))
+    #expect(HIDPP.batteryStatus(from: report([0x11, 0xFF, 0x08, 0x11, 0x00, 0x01, 0x00]), feature: .unified)! == (5, false))
+    #expect(HIDPP.batteryStatus(from: report([0x11, 0xFF, 0x08, 0x11, 0x00, 0x00, 0x00]), feature: .unified) == nil)
+}
+
+@Test("BatteryStatus charge 0 means unknown")
+func legacyZeroIsUnknown() {
+    #expect(HIDPP.batteryStatus(from: report([0x11, 0xFF, 0x05, 0x01, 0x00, 0x00, 0x00]), feature: .legacy) == nil)
+}
+
+@Test("Approximate percent picks the highest level flag")
+func approximatePercent() {
+    #expect(HIDPP.approximatePercent(levelFlags: 0x0C) == 100)
+    #expect(HIDPP.approximatePercent(levelFlags: 0x02) == 15)
+    #expect(HIDPP.approximatePercent(levelFlags: 0x00) == nil)
 }
 
 @Test("Fills a missing level from a HID++ reading matched by Bluetooth address")
@@ -80,10 +98,10 @@ func chargingFlag() {
     let unifiedDischarging = report([0x11, 0xFF, 0x08, 0x11, 0x64, 0x08, 0x00])
     let statusAlmostFull = report([0x11, 0xFF, 0x05, 0x01, 0x5A, 0x00, 0x02])
 
-    #expect(HIDPP.batteryStatus(from: unifiedCharging, chargingCodes: HIDPP.unifiedBatteryChargingCodes)! == (64, true))
-    #expect(HIDPP.batteryStatus(from: unifiedFull, chargingCodes: HIDPP.unifiedBatteryChargingCodes)! == (100, false))
-    #expect(HIDPP.batteryStatus(from: unifiedDischarging, chargingCodes: HIDPP.unifiedBatteryChargingCodes)! == (100, false))
-    #expect(HIDPP.batteryStatus(from: statusAlmostFull, chargingCodes: HIDPP.batteryStatusChargingCodes)! == (90, true))
+    #expect(HIDPP.batteryStatus(from: unifiedCharging, feature: .unified)! == (64, true))
+    #expect(HIDPP.batteryStatus(from: unifiedFull, feature: .unified)! == (100, false))
+    #expect(HIDPP.batteryStatus(from: unifiedDischarging, feature: .unified)! == (100, false))
+    #expect(HIDPP.batteryStatus(from: statusAlmostFull, feature: .legacy)! == (90, true))
 }
 
 @Test("Charging state merges onto devices macOS already reports")
