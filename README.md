@@ -38,6 +38,7 @@ Logitech 장치의 배터리·충전 상태를 읽으려면 **입력 모니터�
 | `HIDPPBattery.swift` | Logitech HID++ 메시지 구성/해석, 장치 조회 |
 | `LaunchAtLogin.swift` | 로그인 시 자동 실행 (SMAppService) |
 | `LowBatteryAlerts.swift` | 배터리 부족 알림 판단, macOS 알림 전송 |
+| `Resources/AppIcon.icns` | 앱 아이콘 (`scripts/make-icon.swift`로 생성) |
 
 ## 로그
 
