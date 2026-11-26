@@ -139,7 +139,7 @@ enum HIDPPBatteryReader {
                 Logger.app.notice("HID++: no battery reply from \(name, privacy: .public)")
                 return
             }
-            Logger.app.notice("HID++: \(name, privacy: .public) battery \(status.percent)% charging=\(status.isCharging)")
+            Logger.app.debug("HID++: \(name, privacy: .public) battery \(status.percent)% charging=\(status.isCharging)")
             result.features[cacheKey] = status.ref
             result.readings.append(
                 HIDPPReading(address: address, name: name, percent: status.percent, isCharging: status.isCharging))

@@ -42,7 +42,8 @@ Logitech 장치의 배터리·충전 상태를 읽으려면 **입력 모니터�
 ## 로그
 
 ```bash
-/usr/bin/log show --last 5m --predicate 'subsystem == "local.btbattery"'
+/usr/bin/log show --last 5m --predicate 'subsystem == "local.btbattery"'   # 오류·경고
+/usr/bin/log stream --level debug --predicate 'subsystem == "local.btbattery"'   # 매 조회 결과 (실시간)
 ```
 
 ## 테스트

@@ -24,7 +24,14 @@ final class BatteryStore: ObservableObject {
 
     private var timer: Timer?
     private let notifier = Notifier()
-    private var lowAlertedKeys: Set<String> = []
+    private var lowAlertedKeys = Set(
+        UserDefaults.standard.stringArray(forKey: AlertThreshold.alertedKeysDefaultsKey) ?? []
+    ) {
+        didSet {
+            guard lowAlertedKeys != oldValue else { return }
+            UserDefaults.standard.set(lowAlertedKeys.sorted(), forKey: AlertThreshold.alertedKeysDefaultsKey)
+        }
+    }
     private var hidppReadings: [HIDPPReading] = []
     private var hidppFeatures: [String: FeatureRef] = [:]
 
@@ -81,8 +88,7 @@ final class BatteryStore: ObservableObject {
         let result = LowBatteryAlerts.check(devices, alreadyAlerted: lowAlertedKeys, threshold: alertThreshold)
         lowAlertedKeys = result.lowKeys
         for alert in result.alerts {
-            let showsLabel = devices.first { $0.name == alert.deviceName }.map { $0.levels.count > 1 } ?? false
-            notifier.post(title: "배터리 부족", body: LowBatteryAlerts.message(for: alert, showsLabel: showsLabel))
+            notifier.post(title: "배터리 부족", body: LowBatteryAlerts.message(for: alert))
         }
     }
 
