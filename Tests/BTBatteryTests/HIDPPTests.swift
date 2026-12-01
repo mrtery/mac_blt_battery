@@ -99,7 +99,7 @@ func chargingFlag() {
     let statusAlmostFull = report([0x11, 0xFF, 0x05, 0x01, 0x5A, 0x00, 0x02])
 
     #expect(HIDPP.batteryStatus(from: unifiedCharging, feature: .unified)! == (64, true))
-    #expect(HIDPP.batteryStatus(from: unifiedFull, feature: .unified)! == (100, false))
+    #expect(HIDPP.batteryStatus(from: unifiedFull, feature: .unified)! == (100, true))  // full but still on the cable
     #expect(HIDPP.batteryStatus(from: unifiedDischarging, feature: .unified)! == (100, false))
     #expect(HIDPP.batteryStatus(from: statusAlmostFull, feature: .legacy)! == (90, true))
 }

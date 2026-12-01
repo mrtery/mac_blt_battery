@@ -60,8 +60,12 @@ final class BatteryStore: ObservableObject {
                 lastUpdated = Date()
                 if !parsed.isEmpty {
                     let result = await Self.readHIDPPBatteries(wanted: parsed, knownFeatures: hidppFeatures)
-                    hidppFeatures = result.features
-                    hidppReadings = result.readings
+                    hidppFeatures.merge(result.features) { $1 }
+                    // A device that misses one 0.5 s reply keeps its last reading instead of flickering off.
+                    let missed = hidppReadings.filter { old in
+                        parsed.contains { $0.matches(old) } && !result.readings.contains { ($0.address ?? $0.name) == (old.address ?? old.name) }
+                    }
+                    hidppReadings = result.readings + missed
                     hidppDeniedDevices = result.deniedDevices
                     publish(parsed)
                 }

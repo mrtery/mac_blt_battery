@@ -72,9 +72,10 @@ enum BatteryFeature: UInt16, CaseIterable {
 
     var statusFunction: UInt8 { self == .unified ? 1 : 0 }
 
-    /// Status codes meaning "charging": UnifiedBattery 1 charging, 2 slow (3 full, 4 error);
-    /// BatteryStatus 1 recharging, 2 almost full, 4 slow recharge (3 full).
-    var chargingCodes: Set<UInt8> { self == .unified ? [1, 2] : [1, 2, 4] }
+    /// Status codes meaning "on the charger": UnifiedBattery 1 charging, 2 slow, 3 full (4 error);
+    /// BatteryStatus 1 recharging, 2 almost full, 3 full, 4 slow recharge.
+    /// "Full" still means plugged in: a keyboard left on the cable at 100% reports 3, not 1.
+    var chargingCodes: Set<UInt8> { self == .unified ? [1, 2, 3] : [1, 2, 3, 4] }
 }
 
 /// Where a device's battery feature lives; cached so later reads skip the lookup round trip.
