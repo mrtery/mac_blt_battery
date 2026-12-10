@@ -36,5 +36,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days "$VALID_DAYS" \
 openssl pkcs12 -export -legacy -inkey "$WORK/key.pem" -in "$WORK/cert.pem" \
   -name "$NAME" -out "$WORK/identity.p12" -passout "pass:$P12_PASS"
 
-security import "$WORK/identity.p12" -k "$KEYCHAIN" -P "$P12_PASS" -T /usr/bin/codesign
+# No -T: codesign must ask for the key on each build. Pre-trusting codesign would let any program
+# running as this user sign itself as local.btbattery and inherit the app's privacy permissions.
+security import "$WORK/identity.p12" -k "$KEYCHAIN" -P "$P12_PASS"
 echo "Created identity '$NAME'."

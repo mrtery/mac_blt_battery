@@ -126,7 +126,7 @@ enum HIDPPBatteryReader {
 
             let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
             guard openResult == kIOReturnSuccess else {
-                Logger.app.notice("HID++: cannot open \(name, privacy: .public) (\(openResult, privacy: .public))")
+                Logger.app.notice("HID++: cannot open \(name, privacy: .private(mask: .hash)) (\(openResult, privacy: .public))")
                 if openResult == kIOReturnNotPermitted { result.deniedDevices.append(name) }
                 return
             }
@@ -137,10 +137,10 @@ enum HIDPPBatteryReader {
             }
             let cacheKey = address ?? name
             guard let status = DeviceSession(device: device).batteryStatus(known: knownFeatures[cacheKey]) else {
-                Logger.app.notice("HID++: no battery reply from \(name, privacy: .public)")
+                Logger.app.notice("HID++: no battery reply from \(name, privacy: .private(mask: .hash))")
                 return
             }
-            Logger.app.debug("HID++: \(name, privacy: .public) battery \(status.percent)% charging=\(status.isCharging)")
+            Logger.app.debug("HID++: \(name, privacy: .private(mask: .hash)) battery \(status.percent)% charging=\(status.isCharging)")
             result.features[cacheKey] = status.ref
             result.readings.append(
                 HIDPPReading(address: address, name: name, percent: status.percent, isCharging: status.isCharging))

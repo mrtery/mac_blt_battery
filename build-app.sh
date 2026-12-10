@@ -26,11 +26,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 # A stable identity keeps macOS permissions across rebuilds; ad-hoc signing changes every build.
+# Hardened runtime blocks DYLD_INSERT_LIBRARIES, so other code cannot borrow the app's Input Monitoring grant.
 SIGN_ID="BTBattery Local Signing"
 if security find-certificate -c "$SIGN_ID" >/dev/null 2>&1; then
-  codesign --force --sign "$SIGN_ID" "$APP"
+  codesign --force --options runtime --sign "$SIGN_ID" "$APP"
 else
   echo "warning: '$SIGN_ID' not found (run scripts/make-signing-cert.sh); using ad-hoc signing" >&2
-  codesign --force --sign - "$APP"
+  codesign --force --options runtime --sign - "$APP"
 fi
 echo "Built $APP"

@@ -32,7 +32,7 @@ final class BatteryStore: ObservableObject {
             UserDefaults.standard.set(lowAlertedKeys.sorted(), forKey: AlertThreshold.alertedKeysDefaultsKey)
         }
     }
-    private var hidppReadings: [HIDPPReading] = []
+    private var hidppReadings = HeldReadings()
     private var hidppFeatures: [String: FeatureRef] = [:]
 
     init() {
@@ -61,11 +61,7 @@ final class BatteryStore: ObservableObject {
                 if !parsed.isEmpty {
                     let result = await Self.readHIDPPBatteries(wanted: parsed, knownFeatures: hidppFeatures)
                     hidppFeatures.merge(result.features) { $1 }
-                    // A device that misses one 0.5 s reply keeps its last reading instead of flickering off.
-                    let missed = hidppReadings.filter { old in
-                        parsed.contains { $0.matches(old) } && !result.readings.contains { ($0.address ?? $0.name) == (old.address ?? old.name) }
-                    }
-                    hidppReadings = result.readings + missed
+                    hidppReadings = hidppReadings.updated(with: result.readings, connected: parsed)
                     hidppDeniedDevices = result.deniedDevices
                     publish(parsed)
                 }
@@ -84,8 +80,13 @@ final class BatteryStore: ObservableObject {
 
     private func publish(_ parsed: [BluetoothDevice]) {
         devices = parsed
-            .map { $0.merging(hidppReadings) }
-            .sorted { ($0.lowestPercent ?? 101, $0.name) < ($1.lowestPercent ?? 101, $1.name) }
+            .map { $0.merging(hidppReadings.readings) }
+            .sorted(by: Self.lowestFirst)
+    }
+
+    /// Lowest battery first; devices without a level go last, ties by name.
+    nonisolated static func lowestFirst(_ a: BluetoothDevice, _ b: BluetoothDevice) -> Bool {
+        (a.lowestPercent ?? 101, a.name) < (b.lowestPercent ?? 101, b.name)
     }
 
     private func notifyLowBattery() {
@@ -96,11 +97,18 @@ final class BatteryStore: ObservableObject {
         }
     }
 
-    /// shortcut: blocks a pool thread (≤0.5s per request) while pumping its run loop; move to a dedicated Thread if devices multiply.
+    /// Runs on its own thread: the reader blocks while pumping that thread's run loop (≤0.5 s per request),
+    /// which must not tie up a Swift concurrency pool thread.
     private static func readHIDPPBatteries(
         wanted: [BluetoothDevice], knownFeatures: [String: FeatureRef]
     ) async -> HIDPPBatteryReader.Result {
-        await Task.detached { HIDPPBatteryReader.read(wanted: wanted, knownFeatures: knownFeatures) }.value
+        await withCheckedContinuation { continuation in
+            let thread = Thread {
+                continuation.resume(returning: HIDPPBatteryReader.read(wanted: wanted, knownFeatures: knownFeatures))
+            }
+            thread.name = "HID++ battery reader"
+            thread.start()
+        }
     }
 
     /// Kills a hung system_profiler so `isLoading` is always released and later refreshes still run.
@@ -138,4 +146,29 @@ final class BatteryStore: ObservableObject {
             }
         }
     }
+}
+
+/// HID++ readings kept between refreshes. A connected device that misses a reply (the 0.5 s timeout,
+/// a sleeping keyboard) keeps its last reading for `maxMisses` refreshes, then drops it, so a stale
+/// "charging" state cannot hide low-battery alerts for long.
+struct HeldReadings: Equatable {
+    static let maxMisses = 2
+
+    private(set) var readings: [HIDPPReading] = []
+    private var misses: [String: Int] = [:]
+
+    func updated(with fresh: [HIDPPReading], connected: [BluetoothDevice]) -> HeldReadings {
+        let freshKeys = Set(fresh.map(Self.key))
+        let kept = readings.filter { old in
+            !freshKeys.contains(Self.key(old)) && connected.contains { $0.matches(old) }
+                && misses[Self.key(old), default: 0] < Self.maxMisses
+        }
+        var next = HeldReadings()
+        next.readings = fresh + kept
+        // uniquingKeysWith: one device can expose two HID interfaces, giving two readings with the same key.
+        next.misses = Dictionary(kept.map { (Self.key($0), misses[Self.key($0), default: 0] + 1) }, uniquingKeysWith: max)
+        return next
+    }
+
+    private static func key(_ reading: HIDPPReading) -> String { reading.address ?? reading.name }
 }

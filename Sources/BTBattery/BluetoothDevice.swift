@@ -12,7 +12,9 @@ struct BluetoothDevice: Equatable, Identifiable {
     let kind: String
     let levels: [BatteryLevel]
     var isCharging = false
-    var id: String { address.isEmpty ? name : address }
+    /// Set by the parser on address-less devices that share a name, so list ids and alert keys stay unique.
+    var idSuffix = ""
+    var id: String { address.isEmpty ? name + idSuffix : address }
 
     var lowestPercent: Int? { levels.map(\.percent).min() }
 
@@ -36,7 +38,7 @@ struct BluetoothDevice: Equatable, Identifiable {
             ? [BatteryLevel(label: BluetoothParser.mainLabel, percent: reading.percent)]
             : levels
         return BluetoothDevice(name: name, address: address, kind: kind,
-                               levels: mergedLevels, isCharging: reading.isCharging)
+                               levels: mergedLevels, isCharging: reading.isCharging, idSuffix: idSuffix)
     }
 
     var symbolName: String {
@@ -71,9 +73,24 @@ enum BluetoothParser {
             let controllers = root["SPBluetoothDataType"] as? [[String: Any]]
         else { throw ParseError.unexpectedFormat }
 
-        return controllers
+        let devices = controllers
             .flatMap { ($0["device_connected"] as? [[String: Any]]) ?? [] }
             .flatMap { entry in entry.compactMap { device(name: $0.key, info: $0.value) } }
+        return withUniqueIDs(devices)
+    }
+
+    /// Second and later address-less devices with the same name get "#2", "#3"… appended to their id.
+    static func withUniqueIDs(_ devices: [BluetoothDevice]) -> [BluetoothDevice] {
+        var seen: [String: Int] = [:]
+        return devices.map { device in
+            guard device.address.isEmpty else { return device }
+            let count = seen[device.name, default: 0] + 1
+            seen[device.name] = count
+            guard count > 1 else { return device }
+            var copy = device
+            copy.idSuffix = "#\(count)"
+            return copy
+        }
     }
 
     private static func device(name: String, info: Any) -> BluetoothDevice? {
