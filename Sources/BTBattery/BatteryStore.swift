@@ -2,6 +2,26 @@ import Foundation
 
 @MainActor
 final class BatteryStore: ObservableObject {
+    /// What the store reads from and writes to; `live` in the app, fakes in tests.
+    struct Dependencies {
+        var readProfiler: @Sendable () async throws -> Data
+        var readHIDPP: @Sendable ([BluetoothDevice], [String: FeatureRef]) async -> HIDPPBatteryReader.Result
+        var notify: @MainActor (_ title: String, _ body: String) -> Void
+        var defaults: UserDefaults
+        var startsTimers: Bool
+
+        @MainActor static var live: Dependencies {
+            let notifier = Notifier()
+            notifier.requestAuthorization()
+            return Dependencies(
+                readProfiler: { try await BatteryStore.runSystemProfiler() },
+                readHIDPP: { await BatteryStore.readHIDPPBatteries(wanted: $0, knownFeatures: $1) },
+                notify: notifier.post,
+                defaults: .standard,
+                startsTimers: true)
+        }
+    }
+
     static let refreshInterval: TimeInterval = 60
     /// Charging state is re-read this often over HID++ alone: the devices send no event when the cable goes in or out.
     static let chargingPollInterval: TimeInterval = 5
@@ -13,13 +33,11 @@ final class BatteryStore: ObservableObject {
     /// Devices macOS would not let us open for HID++ (needs Input Monitoring).
     @Published private(set) var hidppDeniedDevices: [String] = []
     /// Low-battery notification threshold in percent; saved and applied right away.
-    @Published var alertThreshold = AlertThreshold.validated(
-        UserDefaults.standard.integer(forKey: AlertThreshold.defaultsKey)
-    ) {
+    @Published var alertThreshold: Int {
         didSet {
             let valid = AlertThreshold.validated(alertThreshold)
             guard valid == alertThreshold else { alertThreshold = valid; return }
-            UserDefaults.standard.set(valid, forKey: AlertThreshold.defaultsKey)
+            deps.defaults.set(valid, forKey: AlertThreshold.defaultsKey)
             notifyLowBattery()
         }
     }
@@ -29,21 +47,22 @@ final class BatteryStore: ObservableObject {
     private var isPolling = false
     /// Last system_profiler result, reused by the charging poll.
     private var connected: [BluetoothDevice] = []
-    private let notifier = Notifier()
-    private var lowAlertedKeys = Set(
-        UserDefaults.standard.stringArray(forKey: AlertThreshold.alertedKeysDefaultsKey) ?? []
-    ) {
+    private let deps: Dependencies
+    private var lowAlertedKeys: Set<String> {
         didSet {
             guard lowAlertedKeys != oldValue else { return }
-            UserDefaults.standard.set(lowAlertedKeys.sorted(), forKey: AlertThreshold.alertedKeysDefaultsKey)
+            deps.defaults.set(lowAlertedKeys.sorted(), forKey: AlertThreshold.alertedKeysDefaultsKey)
         }
     }
     private var hidppReadings = HeldReadings()
     private var hidppFeatures: [String: FeatureRef] = [:]
 
-    init() {
-        notifier.requestAuthorization()
+    init(dependencies: Dependencies = .live) {
+        deps = dependencies
+        alertThreshold = AlertThreshold.validated(deps.defaults.integer(forKey: AlertThreshold.defaultsKey))
+        lowAlertedKeys = Set(deps.defaults.stringArray(forKey: AlertThreshold.alertedKeysDefaultsKey) ?? [])
         refresh()
+        guard deps.startsTimers else { return }
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -61,7 +80,7 @@ final class BatteryStore: ObservableObject {
         Task {
             defer { isLoading = false }
             do {
-                let parsed = try BluetoothParser.parse(await Self.runSystemProfiler())
+                let parsed = try BluetoothParser.parse(await deps.readProfiler())
                 // Show macOS's values right away (with the last HID++ values), then fill in fresh HID++ ones.
                 // HID++ runs for every device: it is the only source of charging state. Non-Logitech devices are skipped by the reader.
                 connected = parsed
@@ -69,7 +88,7 @@ final class BatteryStore: ObservableObject {
                 errorMessage = nil
                 lastUpdated = Date()
                 if !parsed.isEmpty {
-                    let result = await Self.readHIDPPBatteries(wanted: parsed, knownFeatures: hidppFeatures)
+                    let result = await deps.readHIDPP(parsed, hidppFeatures)
                     hidppFeatures.merge(result.features) { $1 }
                     hidppReadings = hidppReadings.updated(with: result.readings, connected: parsed)
                     hidppDeniedDevices = result.deniedDevices
@@ -83,13 +102,13 @@ final class BatteryStore: ObservableObject {
     }
 
     /// Re-reads only devices that already answered HID++, so devices macOS will not open are not retried every few seconds.
-    private func pollCharging() {
+    func pollCharging() {
         let targets = Self.pollTargets(connected, readings: hidppReadings.readings)
         guard !isLoading, !isPolling, !targets.isEmpty else { return }
         isPolling = true
         Task {
             defer { isPolling = false }
-            let result = await Self.readHIDPPBatteries(wanted: targets, knownFeatures: hidppFeatures)
+            let result = await deps.readHIDPP(targets, hidppFeatures)
             hidppReadings = hidppReadings.refreshed(with: result.readings)
             let before = devices
             publish(connected)
@@ -122,7 +141,7 @@ final class BatteryStore: ObservableObject {
         let result = LowBatteryAlerts.check(devices, alreadyAlerted: lowAlertedKeys, threshold: alertThreshold)
         lowAlertedKeys = result.lowKeys
         for alert in result.alerts {
-            notifier.post(title: "배터리 부족", body: LowBatteryAlerts.message(for: alert))
+            deps.notify("배터리 부족", LowBatteryAlerts.message(for: alert))
         }
     }
 
@@ -143,7 +162,7 @@ final class BatteryStore: ObservableObject {
     /// Kills a hung system_profiler so `isLoading` is always released and later refreshes still run.
     nonisolated static let profilerTimeout: TimeInterval = 10
 
-    private static func runSystemProfiler() async throws -> Data {
+    static func runSystemProfiler() async throws -> Data {
         try await Task.detached {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")

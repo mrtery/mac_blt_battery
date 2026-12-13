@@ -162,6 +162,25 @@ enum HIDPPBatteryReader {
         IOHIDDeviceGetProperty(device, key as CFString)
     }
 
+    /// Tries the cached feature first (indices can change after a firmware update), then looks features up
+    /// in preference order. `send` is one request/reply round trip, nil on error or timeout.
+    static func batteryStatus(
+        known: FeatureRef?, send: ([UInt8]) -> [UInt8]?
+    ) -> (percent: Int, isCharging: Bool, ref: FeatureRef)? {
+        func query(_ ref: FeatureRef) -> (percent: Int, isCharging: Bool, ref: FeatureRef)? {
+            send(HIDPP.request(featureIndex: ref.index, function: ref.feature.statusFunction))
+                .flatMap { HIDPP.batteryStatus(from: $0, feature: ref.feature) }
+                .map { ($0.percent, $0.isCharging, ref) }
+        }
+        if let known, let status = query(known) { return status }
+        for feature in BatteryFeature.allCases {
+            guard let index = send(HIDPP.featureLookup(feature.rawValue)).flatMap(HIDPP.featureIndex)
+            else { continue }
+            if let status = query(FeatureRef(feature: feature, index: index)) { return status }
+        }
+        return nil
+    }
+
     /// One request/response conversation with a device; the matching input report lands in `reply`.
     private final class DeviceSession {
         private let device: IOHIDDevice
@@ -176,7 +195,6 @@ enum HIDPPBatteryReader {
             buffer.deallocate()
         }
 
-        /// Tries the cached feature first (indices can change after a firmware update), then looks features up.
         func batteryStatus(known: FeatureRef?) -> (percent: Int, isCharging: Bool, ref: FeatureRef)? {
             let context = Unmanaged.passUnretained(self).toOpaque()
             IOHIDDeviceRegisterInputReportCallback(device, buffer, 64, { context, _, _, _, _, report, length in
@@ -184,22 +202,7 @@ enum HIDPPBatteryReader {
                 let session = Unmanaged<DeviceSession>.fromOpaque(context).takeUnretainedValue()
                 session.receive(Array(UnsafeBufferPointer(start: report, count: length)))
             }, context)
-
-            if let known, let status = query(known) {
-                return (status.percent, status.isCharging, known)
-            }
-            for feature in BatteryFeature.allCases {
-                guard let index = send(HIDPP.featureLookup(feature.rawValue)).flatMap(HIDPP.featureIndex)
-                else { continue }
-                let ref = FeatureRef(feature: feature, index: index)
-                if let status = query(ref) { return (status.percent, status.isCharging, ref) }
-            }
-            return nil
-        }
-
-        private func query(_ ref: FeatureRef) -> (percent: Int, isCharging: Bool)? {
-            send(HIDPP.request(featureIndex: ref.index, function: ref.feature.statusFunction))
-                .flatMap { HIDPP.batteryStatus(from: $0, feature: ref.feature) }
+            return HIDPPBatteryReader.batteryStatus(known: known, send: send)
         }
 
         private func receive(_ report: [UInt8]) {
