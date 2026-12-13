@@ -87,3 +87,23 @@ func errorMessages() {
     #expect(BatteryStore.ProfilerError.failed(3).errorDescription?.contains("3") == true)
     #expect(BluetoothParser.ParseError.unexpectedFormat.errorDescription?.isEmpty == false)
 }
+
+@Test("Charging poll applies fresh readings, keeps others, and does not count misses")
+func pollRefreshesWithoutMisses() {
+    let unplugged = HIDPPReading(address: "aa:bb:cc:dd:ee:01", name: "MX KEYS S", percent: 80, isCharging: false)
+    let mouseReading = HIDPPReading(address: "aa:bb:cc:dd:ee:02", name: "MX Master 3S", percent: 50)
+    var held = HeldReadings().updated(with: [keyboardCharging, mouseReading], connected: [keyboard, mouse])
+
+    held = held.refreshed(with: [unplugged])
+    #expect(held.readings == [unplugged, mouseReading])
+
+    // Many empty polls (sleeping devices) drop nothing.
+    for _ in 0..<5 { held = held.refreshed(with: []) }
+    #expect(held.readings == [unplugged, mouseReading])
+}
+
+@Test("Charging poll targets only connected devices that answered HID++ before")
+func pollTargets() {
+    let targets = BatteryStore.pollTargets([keyboard, mouse], readings: [keyboardCharging])
+    #expect(targets == [keyboard])
+}

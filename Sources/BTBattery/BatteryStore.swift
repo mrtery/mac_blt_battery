@@ -3,6 +3,8 @@ import Foundation
 @MainActor
 final class BatteryStore: ObservableObject {
     static let refreshInterval: TimeInterval = 60
+    /// Charging state is re-read this often over HID++ alone: the devices send no event when the cable goes in or out.
+    static let chargingPollInterval: TimeInterval = 5
 
     @Published private(set) var devices: [BluetoothDevice] = []
     @Published private(set) var errorMessage: String?
@@ -23,6 +25,10 @@ final class BatteryStore: ObservableObject {
     }
 
     private var timer: Timer?
+    private var chargingTimer: Timer?
+    private var isPolling = false
+    /// Last system_profiler result, reused by the charging poll.
+    private var connected: [BluetoothDevice] = []
     private let notifier = Notifier()
     private var lowAlertedKeys = Set(
         UserDefaults.standard.stringArray(forKey: AlertThreshold.alertedKeysDefaultsKey) ?? []
@@ -41,6 +47,9 @@ final class BatteryStore: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        chargingTimer = Timer.scheduledTimer(withTimeInterval: Self.chargingPollInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollCharging() }
+        }
     }
 
     /// Lowest battery among all devices, for the menu bar label.
@@ -55,6 +64,7 @@ final class BatteryStore: ObservableObject {
                 let parsed = try BluetoothParser.parse(await Self.runSystemProfiler())
                 // Show macOS's values right away (with the last HID++ values), then fill in fresh HID++ ones.
                 // HID++ runs for every device: it is the only source of charging state. Non-Logitech devices are skipped by the reader.
+                connected = parsed
                 publish(parsed)
                 errorMessage = nil
                 lastUpdated = Date()
@@ -70,6 +80,25 @@ final class BatteryStore: ObservableObject {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// Re-reads only devices that already answered HID++, so devices macOS will not open are not retried every few seconds.
+    private func pollCharging() {
+        let targets = Self.pollTargets(connected, readings: hidppReadings.readings)
+        guard !isLoading, !isPolling, !targets.isEmpty else { return }
+        isPolling = true
+        Task {
+            defer { isPolling = false }
+            let result = await Self.readHIDPPBatteries(wanted: targets, knownFeatures: hidppFeatures)
+            hidppReadings = hidppReadings.refreshed(with: result.readings)
+            let before = devices
+            publish(connected)
+            if devices != before { notifyLowBattery() }
+        }
+    }
+
+    nonisolated static func pollTargets(_ connected: [BluetoothDevice], readings: [HIDPPReading]) -> [BluetoothDevice] {
+        connected.filter { device in readings.contains(where: device.matches) }
     }
 
     /// Asks macOS for Input Monitoring, then re-reads. macOS may need the app relaunched after granting.
@@ -167,6 +196,16 @@ struct HeldReadings: Equatable {
         next.readings = fresh + kept
         // uniquingKeysWith: one device can expose two HID interfaces, giving two readings with the same key.
         next.misses = Dictionary(kept.map { (Self.key($0), misses[Self.key($0), default: 0] + 1) }, uniquingKeysWith: max)
+        return next
+    }
+
+    /// Applies fresh readings from the charging poll; a missed poll reply is not counted as a miss,
+    /// so a keyboard asleep between keystrokes keeps its reading until the next full refresh.
+    func refreshed(with fresh: [HIDPPReading]) -> HeldReadings {
+        let freshKeys = Set(fresh.map(Self.key))
+        var next = self
+        next.readings = fresh + readings.filter { !freshKeys.contains(Self.key($0)) }
+        next.misses = misses.filter { !freshKeys.contains($0.key) }
         return next
     }
 
